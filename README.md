@@ -1,9 +1,29 @@
 # MCMS mouse line refresh tracker
 
-Reads an MCMS "All Animals" export and produces:
+## Summary
 
-- **`Mouse_line_tracker_<date>.xlsx`**: line status (green/amber/red), live mice, possible pairings, matings since 2022, all mice since 2022, and a "How to read this" sheet.
-- **`Mouse_line_pedigrees_<date>.pdf`**: one breeding tree per line, coloured by drift generations.
+Transgenic mouse lines kept by breeding within the colony slowly drift away from their background strain. New spontaneous mutations arise and become fixed, and close matings (such as brother × sister) concentrate them. The standard remedy is to "refresh" a line by backcrossing it to fresh wild-type stock every 5–10 generations (Jackson Laboratory guidance). This tool tells you **which lines are due for a refresh and which breeding pairs to use in the meantime.**
+
+**What it does:**
+
+1. **Finds your data:** picks up the newest MCMS "All Animals" export (CSV) in its folder.
+2. **Builds the pedigree:** links every mouse to its sire and dam, across all years and all colonies, so crosses between lines are traced correctly.
+3. **Recognises stock colonies:** colonies where every animal is wild type (e.g. a C57BL/6J breeding colony) are used for ancestry but not reported as lines. Wild-type animals with no recorded parents count as fresh stock.
+4. **Scores every mouse:**
+   - **Drift generations:** how many generations of in-colony breeding its genome has been through since fresh wild-type stock. Each generation within the line adds about 1; each backcross to fresh WT roughly halves it.
+   - **Inbreeding coefficient (F):** how closely related its parents were (0.25 for one brother × sister mating, rising with repeated close matings).
+   - **Generations since last backcross:** a simple count that resets when fresh WT is used.
+5. **Rates each line** green, amber or red from its live mice, using thresholds you can change (default: amber at 5 drift generations, red at 10).
+6. **Suggests pairings:** for every live male × female within a line, predicts the pups' drift and F, flags siblings and parent × offspring pairs, and ranks the safest first.
+7. **Writes the reports:**
+   - **`Mouse_line_tracker_<date>.xlsx`**: line status and recommended action, live mice, possible pairings, all matings (fresh-WT crosses highlighted), all mice, and a "How to read this" sheet.
+   - **`Mouse_line_pedigrees_<date>.pdf`**: one breeding tree per line, coloured by drift generations.
+
+**Limits:** it can only see what MCMS records. Ancestors missing from the export (for example from another group's colony) or animals with no recorded parents end the trace there, so scores for their descendants are minimums. The tool does not detect actual mutations; it estimates the risk from the breeding history.
+
+**Quick start:** download the MCMS export into this folder, then run `python mouse_line_tracker.py`. Full setup instructions are below.
+
+---
 
 Files in this repository:
 
@@ -43,7 +63,7 @@ To update later: `git pull` inside the folder.
 5. Click **Run live**.
 6. **Download to file** (CSV). The file will be called something like `download_RepAllMice_061226.csv`.
 
-Save the CSV in the same folder as `mouse_line_tracker.py` (or note where it is).
+**Save the CSV in the same folder as `mouse_line_tracker.py`.** The tracker finds it by itself, so you never need to type its name. Old exports can stay in the folder: it uses the newest file whose name contains `RepAllMice` (or, if there is none, the newest `.csv`).
 
 > **Tip:** the tracker can only trace ancestors that are in the export. Parents from colonies you don't manage (for example another group's line) show as "not in export", and the drift and F values for their descendants are minimums. If you can, also include any colonies your breeders came from.
 
@@ -92,13 +112,10 @@ You only do this section once.
 ```bash
 conda activate mouse-tracker
 cd path/to/mouse_tracker_folder
-python mouse_line_tracker.py download_RepAllMice_061226.csv results
+python mouse_line_tracker.py
 ```
 
-- First argument: the CSV you downloaded from MCMS.
-- Second argument (optional): the folder to write the outputs to. It is created if it doesn't exist. If you leave it out, outputs go in the current folder.
-
-It takes a few seconds. When it finishes it prints a summary table in the terminal and writes:
+That's it. It prints which CSV it is using (e.g. `Using download_RepAllMice_061226.csv`), which colonies it treated as stock, and a summary table, then writes:
 
 ```
 results/
@@ -113,24 +130,32 @@ When you're done:
 conda deactivate
 ```
 
+**Optional extras** (add after `python mouse_line_tracker.py`):
+
+| Option | Example | What it does |
+|---|---|---|
+| a file name | `python mouse_line_tracker.py old_export.csv` | Use a specific CSV instead of the newest one |
+| `--since` | `--since 2022-01-01` | Only report mice born on or after this date (ancestors before it are still traced) |
+| `--exclude` | `--exclude CHRN NADV` | Leave these colony prefixes out of the report |
+| `--out` | `--out reports_dec` | Write to a different folder (default `results`) |
+
 **Windows paths:** if a file or folder name has spaces, put it in quotes, e.g.
-`python mouse_line_tracker.py "C:\Users\me\Downloads\download_RepAllMice_061226.csv" results`
+`python mouse_line_tracker.py "C:\Users\me\Downloads\download_RepAllMice_061226.csv"`
 
 ---
 
 ## 4. Settings
 
-Open `mouse_line_tracker.py` in any text editor; the settings are near the top:
+**Stock colonies are detected automatically.** Any colony in which every animal is wild type (for example a C57BL/6J or CD-1 breeding colony) is not reported as a line, but its animals are still used to trace ancestry and count as fresh wild-type stock. The colonies it treated this way are listed in the terminal and at the top of the **Line summary** sheet. To leave out anything else, use `--exclude`.
+
+**Default thresholds** are near the top of `mouse_line_tracker.py`:
 
 ```python
-START_DATE = "2022-01-01"                            # report mice born on/after this date
-EXCLUDE_COLONIES = {"xxxx"}                          # exclude your non-transgenic stock colonies
-DRIFT_AMBER, DRIFT_RED = 5, 10                       # JAX: refresh every 5-10 generations
-F_AMBER, F_RED = 0.375, 0.5                          # F after 2 / 3 generations of full-sib mating
+DRIFT_AMBER, DRIFT_RED = 5, 10      # JAX: refresh every 5-10 generations
+F_AMBER, F_RED = 0.375, 0.5         # F after 2 / 3 generations of full-sib mating
 ```
 
-- Add any other non-transgenic stock colonies to `EXCLUDE_COLONIES`. They are still used for tracing ancestry, just not reported as lines.
-- The thresholds can also be changed after the fact in the yellow cells on the **Line summary** sheet of the Excel file; status and colours update automatically.
+You can also change them after the fact in the yellow cells on the **Line summary** sheet of the Excel file; status and colours update automatically.
 
 ---
 
@@ -163,6 +188,8 @@ They also run automatically on GitHub (the **Actions** tab) every time code is p
 |---|---|
 | `conda: command not found` | Install Miniconda, or on Windows use **Anaconda Prompt** rather than the normal Command Prompt. |
 | `ModuleNotFoundError` | You forgot `conda activate mouse-tracker`. |
+| `No CSV file found` | Save the MCMS export into the same folder as `mouse_line_tracker.py`, or give its path: `python mouse_line_tracker.py "path\to\file.csv"`. |
+| It picked the wrong CSV | It uses the newest file with `RepAllMice` in its name. Delete or move old exports, or name the file you want. |
 | `Graphviz 'dot' not found - skipping pedigree trees` | Run `conda install -n mouse-tracker -c conda-forge graphviz`, then try again. |
 | `KeyError` mentioning a column name | MCMS changed the export columns. The script needs: Animal Name, Birth Date, Arrival Date, Created Date, Sex, Life Status, Fate, Genotype, Father Name, Mother Name, Colony Prefix, Colony Name, Genetic Background, Current Mating, Cage. |
 | Excel says the file is in use | Close the previous report in Excel before rerunning (outputs with the same date overwrite each other). |

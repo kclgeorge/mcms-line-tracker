@@ -3,7 +3,16 @@
 Mouse line refresh tracker for MCMS "RepAllMice" CSV exports.
 
 Usage:
-    python mouse_line_tracker.py download_RepAllMice_XXXXXX.csv [output_folder]
+    python mouse_line_tracker.py                 # uses the newest CSV in this folder
+    python mouse_line_tracker.py export.csv      # or name a file
+Options:
+    --out FOLDER        where to write the reports (default: results)
+    --since YYYY-MM-DD  only report mice born on/after this date (default: all)
+    --exclude A B ...   colony prefixes to leave out of the report
+
+Colonies in which every animal is wild type (stock colonies such as a C57BL/6J
+breeding colony) are detected automatically and not reported as lines; they are
+still used to trace ancestry.
 
 Produces:
     Mouse_line_tracker_<date>.xlsx   - summary, breeders, pairings, refresh history, all mice
@@ -23,6 +32,7 @@ so ancestry before the reporting window is still counted):
   * Generations since last backcross: 1 + min(sire, dam). Resets to 1 on any cross to
     fresh WT; the simple "how many generations since we last outcrossed" count.
 """
+import argparse
 import re
 import sys
 import shutil
@@ -34,8 +44,6 @@ import numpy as np
 import pandas as pd
 
 # ----------------------------------------------------------------- settings
-START_DATE = "2022-01-01"                         # report mice born on/after this date
-EXCLUDE_COLONIES = {"GGCB", "GGCD", "CBGG", "SDGG"}  # non-transgenic stock colonies
 WT_GENOTYPES = {"WT", "Wildtype", "Wild type", "wt"}
 DRIFT_AMBER, DRIFT_RED = 5, 10      # JAX: refresh every 5-10 generations
 F_AMBER, F_RED = 0.375, 0.5         # F after 2 / 3 consecutive generations of full-sib mating
@@ -151,7 +159,27 @@ def compute_metrics(nodes, order, idx):
     return K, F, drift, since_bx, lower_bound, depth
 
 
-def analyse(csv_path):
+def stock_colonies(df):
+    """Colonies in which every animal is wild type (blank genotypes count as WT)."""
+    g = df["Genotype"].fillna("WT").str.strip()
+    is_wt = g.isin(WT_GENOTYPES)
+    return set(is_wt.groupby(df["Colony Prefix"]).all().loc[lambda x: x].index)
+
+
+def find_csv(folders):
+    """Newest MCMS export in the given folders (prefers names containing 'RepAllMice')."""
+    files = []
+    for f in folders:
+        files += [p for p in Path(f).glob("*.csv") if p.is_file()]
+    files = list(dict.fromkeys(p.resolve() for p in files))
+    if not files:
+        return None, 0
+    mcms = [p for p in files if "repallmice" in p.name.lower()]
+    pool = mcms or files
+    return max(pool, key=lambda p: p.stat().st_mtime), len(pool)
+
+
+def analyse(csv_path, since=None, exclude=()):
     df = load(csv_path)
     nodes, order, idx = build_pedigree(df)
     K, F, drift, since_bx, lb, depth = compute_metrics(nodes, order, idx)
@@ -168,14 +196,19 @@ def analyse(csv_path):
     mice["Sire line"] = mice["Father Name"].map(lambda x: colony_of.get(x, "not in export") if isinstance(x, str) else "")
     mice["Dam line"] = mice["Mother Name"].map(lambda x: colony_of.get(x, "not in export") if isinstance(x, str) else "")
     mice["Alive"] = mice["Life Status"].eq("Alive")
-    start = pd.Timestamp(START_DATE)
-    scope = mice[(mice["dob"] >= start) & ~mice["Line"].isin(EXCLUDE_COLONIES)].copy()
-    return dict(df=df, nodes=nodes, idx=idx, K=K, mice=mice, scope=scope)
+    stock = stock_colonies(df)
+    excluded = stock | set(exclude)
+    keep = ~mice["Line"].isin(excluded)
+    if since:
+        keep &= mice["dob"] >= pd.Timestamp(since)
+    scope = mice[keep].copy()
+    return dict(df=df, nodes=nodes, idx=idx, K=K, mice=mice, scope=scope,
+                stock=stock, excluded=excluded, since=since, src=str(csv_path))
 
 
 # ---------------------------------------------------------------- tables
 def matings_table(A):
-    """One row per sire x dam pair that produced 2022+ offspring in an included line."""
+    """One row per sire x dam pair that produced offspring in a reported line."""
     s = A["scope"]
     allm = A["mice"].set_index("Animal Name")
     bred = s[s["Father Name"].notna() & s["Mother Name"].notna()]
@@ -227,9 +260,9 @@ def line_summary(A, matings):
             "Line": line,
             "Colony name": g["Colony Name"].mode().iat[0],
             "Main background": bgs.mode().iat[0] if len(bgs) else "",
-            "Mice born since 2022": len(g),
+            "Mice": len(g),
             "Alive now": int(allg["Alive"].sum()),
-            "Breeding pairs since 2022": len(mt),
+            "Breeding pairs": len(mt),
             "First birth": g["dob"].min(),
             "Last birth": g["dob"].max(),
             "Assessed on": ref_label,
@@ -239,7 +272,7 @@ def line_summary(A, matings):
             "Max F": ref_m["F"].max(),
             "Mean F": ref_m["F"].mean(),
             "Last fresh-WT cross (litter date)": refresh["Last litter"].max() if len(refresh) else pd.NaT,
-            "Fresh-WT crosses since 2022": len(refresh),
+            "Fresh-WT crosses": len(refresh),
             "Ancestry incomplete": "Yes" if ref_m["Unknown ancestry"].any() else "No",
         })
     return pd.DataFrame(rows).sort_values(["Alive now", "Line"], ascending=[False, True])
@@ -247,7 +280,7 @@ def line_summary(A, matings):
 
 def breeders_and_pairs(A):
     mice, K, idx = A["mice"], A["K"], A["idx"]
-    alive = mice[mice["Alive"] & ~mice["Line"].isin(EXCLUDE_COLONIES)].copy()
+    alive = mice[mice["Alive"] & ~mice["Line"].isin(A["excluded"])].copy()
     alive["Age (weeks)"] = ((pd.Timestamp(date.today()) - alive["dob"]).dt.days / 7).round(1)
     alive["Drift if crossed to fresh WT"] = 1 + alive["Drift gens"] / 2
     pairs = []
@@ -353,8 +386,11 @@ def write_excel(A, summary, matings, alive, pairs, out_xlsx):
     ws.title = "Line summary"
     ws["A1"] = "Mouse line refresh tracker"
     ws["A1"].font = Font(name=FONT, size=14, bold=True)
-    ws["A2"] = (f"Source: {Path(A['src']).name} | mice born since {START_DATE} | "
-                f"excluded colonies: {', '.join(sorted(EXCLUDE_COLONIES))} | generated {date.today():%d-%b-%Y}")
+    period = f"mice born since {A['since']}" if A["since"] else "all mice"
+    stock = ", ".join(sorted(A["stock"])) or "none"
+    other = ", ".join(sorted(A["excluded"] - A["stock"]))
+    ws["A2"] = (f"Source: {Path(A['src']).name} | {period} | stock (all-WT) colonies not assessed: {stock}"
+                + (f" | also excluded: {other}" if other else "") + f" | generated {date.today():%d-%b-%Y}")
     ws["A2"].font = Font(name=FONT, size=9, italic=True)
     ws["A4"], ws["B4"], ws["C4"] = "Thresholds (edit yellow cells)", "Amber at", "Red at"
     for c in ("A4", "B4", "C4"):
@@ -435,7 +471,7 @@ def write_excel(A, summary, matings, alive, pairs, out_xlsx):
             formula=[f"OR(${pc}{r1}>='Line summary'!$B$5,${fc}{r1}>='Line summary'!$B$6)"], fill=AMB, stopIfTrue=True))
 
     # ---- Matings / refresh history
-    ws = wb.create_sheet("Matings since 2022")
+    ws = wb.create_sheet("Matings")
     mt = matings.copy()
     r1, r2 = table(ws, mt, 1, formats={"First litter": "dd-mmm-yyyy", "Last litter": "dd-mmm-yyyy",
                                        "Offspring F": f3, "Offspring drift gens": g1,
@@ -446,7 +482,7 @@ def write_excel(A, summary, matings, alive, pairs, out_xlsx):
                                   FormulaRule(formula=[f'${fw}{r1}<>""'], fill=PatternFill("solid", fgColor="DDEBF7")))
 
     # ---- All mice
-    ws = wb.create_sheet("All mice since 2022")
+    ws = wb.create_sheet("All mice")
     cols = ["Line", "Animal Name", "Mating ID", "Litter ID", "Sex", "Birth Date", "Life Status", "Fate",
             "Genotype", "Father Name", "Sire line", "Mother Name", "Dam line", "F", "Drift gens",
             "Gens since backcross", "Unknown ancestry", "Known gens of ancestry", "Genetic Background"]
@@ -458,8 +494,9 @@ def write_excel(A, summary, matings, alive, pairs, out_xlsx):
     ws = wb.create_sheet("How to read this")
     notes = [
         ("What it does", "Builds the full pedigree from every animal in the MCMS export (all years, all colonies, "
-         "including the stock colonies, so ancestors are traced), then reports transgenic lines for mice born "
-         f"since {START_DATE}."),
+         "including stock colonies, so ancestors are traced), then reports every colony that carries a "
+         "transgene or mutation. Colonies where every animal is wild type are treated as stock and not reported "
+         "as lines (they are listed at the top of 'Line summary')."),
         ("Drift generations", "Average number of in-colony breeding generations since fresh wild-type stock. "
          "A WT animal with no recorded parents (e.g. a vendor C57BL/6J) = 0. Pups = 1 + mean of the parents. "
          "Intercrossing adds 1 per generation; one backcross to fresh WT roughly halves it (10 -> 6 -> 4 -> 3 "
@@ -475,11 +512,12 @@ def write_excel(A, summary, matings, alive, pairs, out_xlsx):
          "(e.g. NFAB, NROR, MZHB animals or imported transgenic founders). History before that point is not "
          "counted, so drift and F are minimums for those mice."),
         ("Fresh WT", "Any wild-type animal with no recorded parents. Check the 'Fresh WT background' column on "
-         "'Matings since 2022': a CD-1 used as a breeder resets drift but changes the background."),
+         "'Matings': a CD-1 used as a breeder resets drift but changes the background."),
         ("Possible pairings", "All live male x female combinations per line with the pups' predicted F and drift. "
          "Genotype is not used to rank; filter for the genotypes you need."),
-        ("Rerun", "Download a fresh RepAllMice CSV from MCMS and run: python mouse_line_tracker.py <file.csv>. "
-         "Settings (start date, excluded colonies, thresholds) are at the top of the script."),
+        ("Rerun", "Download a fresh RepAllMice CSV from MCMS into the script's folder and run: python mouse_line_tracker.py "
+         "(it picks the newest CSV). Options: --since YYYY-MM-DD, --exclude PREFIX ..., --out FOLDER. "
+         "Default thresholds are at the top of the script."),
         ("Source", "Jackson Laboratory, 'How to refresh your mutant or transgenic mouse strains' (19 Apr 2018): "
          "refresh every 5-10 generations by backcrossing to the inbred control strain."),
     ]
@@ -515,12 +553,13 @@ def draw_trees(A, matings, out_pdf, tmpdir):
     def esc(x):
         return str(x).replace('"', "'")
 
+    title_since = f", litters since {A['since']}" if A["since"] else ""
     for line in sorted(matings["Line"].unique()):
         mt = matings[matings["Line"] == line]
         if mt.empty:
             continue
         lines = [f'digraph "{line}" {{', 'graph [rankdir=TB, nodesep=0.15, ranksep=0.35, fontname="Arial", '
-                 f'labelloc=t, fontsize=20, label="{line}: breeding pedigree, litters since {START_DATE[:4]}\\n'
+                 f'labelloc=t, fontsize=20, label="{line}: breeding pedigree{title_since}\\n'
                  f'green <{DRIFT_AMBER} drift gens | amber {DRIFT_AMBER}-{DRIFT_RED} | red >={DRIFT_RED} | blue = fresh WT | grey = not in export | '
                  'box = male, oval = female, bold border = alive"];',
                  'node [fontname="Arial", fontsize=9, style=filled, margin="0.05,0.02"];', 'edge [arrowsize=0.4, color="#7F7F7F"];']
@@ -586,12 +625,34 @@ def draw_trees(A, matings, out_pdf, tmpdir):
     return pdfs
 
 
-def main():
-    csv = sys.argv[1]
-    out = Path(sys.argv[2] if len(sys.argv) > 2 else ".")
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Mouse line refresh tracker for MCMS exports")
+    ap.add_argument("csv", nargs="?", help="MCMS export (default: newest CSV in this folder)")
+    ap.add_argument("--out", default="results", help="output folder (default: results)")
+    ap.add_argument("--since", help="only report mice born on/after this date, e.g. 2022-01-01")
+    ap.add_argument("--exclude", nargs="*", default=[], help="colony prefixes to leave out of the report")
+    args = ap.parse_args(argv)
+    if args.csv:
+        csv = Path(args.csv)
+    else:
+        here, script_dir = Path.cwd(), Path(__file__).resolve().parent
+        csv, n = find_csv([here, script_dir])
+        if csv is None:
+            sys.exit(f"No CSV file found in {here}"
+                     + (f" or {script_dir}" if script_dir != here.resolve() else "")
+                     + ". Download the MCMS 'All Animals' report into this folder, or give the file name.")
+        print(f"Using {csv.name}" + (f" (newest of {n} CSV files)" if n > 1 else ""))
+    if not csv.exists():
+        sys.exit(f"File not found: {csv}")
+    if args.since:
+        try:
+            pd.Timestamp(args.since)
+        except ValueError:
+            sys.exit(f"--since must be a date like 2022-01-01, got {args.since!r}")
+    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    A = analyse(csv)
-    A["src"] = csv
+    A = analyse(csv, since=args.since, exclude=args.exclude)
+    print("Stock (all-WT) colonies, used for ancestry only:", ", ".join(sorted(A["stock"])) or "none")
     matings = matings_table(A)
     summary = line_summary(A, matings)
     alive, pairs = breeders_and_pairs(A)
@@ -603,7 +664,7 @@ def main():
     draw_trees(A, matings, out / f"Mouse_line_pedigrees_{stamp}.pdf", tmp)
     pd.set_option("display.width", 250)
     print(summary[["Line", "Alive now", "Assessed on", "Max drift gens", "Max gens since backcross",
-                   "Max F", "Fresh-WT crosses since 2022", "Ancestry incomplete"]].to_string(index=False))
+                   "Max F", "Fresh-WT crosses", "Ancestry incomplete"]].to_string(index=False))
     print("Wrote", xlsx)
 
 

@@ -138,13 +138,38 @@ def test_founder_classification(analysed):
     assert bool(metric(analysed, "TEST3.1a", "Unknown ancestry")) is True
 
 
-def test_scope_filters_date_and_excluded_colonies(analysed):
+def test_stock_colonies_detected_automatically(analysed):
+    assert analysed["stock"] == {"GGCB"}          # every animal WT
     names = set(analysed["scope"]["Animal Name"])
-    assert "TEST1.1a" not in names       # born 2019
-    assert "M00000009" not in names      # GGCB is excluded
+    assert "M00000009" not in names
+    assert "TEST1.1a" in names                    # no date cut-off by default
+    assert len(names) == 13
+
+
+def test_since_and_exclude_options(export_csv):
+    A = T.analyse(str(export_csv), since="2022-01-01")
+    names = set(A["scope"]["Animal Name"])
+    assert "TEST1.1a" not in names                # born 2019
     assert len(names) == 12
-    # but the 2019 founder is still used as an ancestor
-    assert "TEST1.1a" in analysed["nodes"]
+    assert "TEST1.1a" in A["nodes"]               # but still traced as an ancestor
+    assert metric(A, "TEST3.1a", "F") == pytest.approx(0.25)
+    B = T.analyse(str(export_csv), exclude=["TEST"])
+    assert B["scope"].empty
+
+
+def test_find_csv_prefers_newest_mcms_export(tmp_path):
+    import os
+    assert T.find_csv([tmp_path]) == (None, 0)
+    old = tmp_path / "download_RepAllMice_010126.csv"
+    new = tmp_path / "download_RepAllMice_020126.csv"
+    other = tmp_path / "my_notes.csv"
+    for i, f in enumerate((old, new, other)):
+        f.write_text("x")
+        os.utime(f, (1_000_000 + i, 1_000_000 + i))
+    # my_notes.csv is newest, but MCMS exports are preferred
+    assert T.find_csv([tmp_path]) == (new.resolve(), 2)
+    old.unlink(), new.unlink()
+    assert T.find_csv([tmp_path]) == (other.resolve(), 1)
 
 
 # ------------------------------------------------------------------ tables
@@ -158,7 +183,7 @@ def test_line_summary(analysed):
     assert row["Max drift gens"] == pytest.approx(4)
     assert row["Max F"] == pytest.approx(0.5)
     assert row["Max gens since backcross"] == 4
-    assert row["Fresh-WT crosses since 2022"] == 2
+    assert row["Fresh-WT crosses"] == 2
     assert row["Last fresh-WT cross (litter date)"] == pd.Timestamp("2024-07-01")
 
 
@@ -188,17 +213,19 @@ def test_pairings(analysed):
 
 
 # ------------------------------------------------------------------ end to end
-def test_command_line_run(export_csv, tmp_path):
+def test_command_line_finds_csv_by_itself(export_csv, tmp_path):
+    """Run with no arguments from the folder holding the export."""
     out = tmp_path / "results"
-    r = subprocess.run([sys.executable, str(ROOT / "mouse_line_tracker.py"), str(export_csv), str(out)],
-                       capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(ROOT / "mouse_line_tracker.py")],
+                       capture_output=True, text=True, cwd=tmp_path)
     assert r.returncode == 0, r.stderr
+    assert f"Using {export_csv.name}" in r.stdout
     xlsx = list(out.glob("Mouse_line_tracker_*.xlsx"))
     assert len(xlsx) == 1
     from openpyxl import load_workbook
     wb = load_workbook(xlsx[0])
     assert wb.sheetnames == ["Line summary", "Live mice", "Possible pairings",
-                             "Matings since 2022", "All mice since 2022", "How to read this"]
+                             "Matings", "All mice", "How to read this"]
     ws = wb["Line summary"]
     assert ws["B5"].value == T.DRIFT_AMBER and ws["C5"].value == T.DRIFT_RED
     assert ws["A9"].value == "TEST"
@@ -206,3 +233,15 @@ def test_command_line_run(export_csv, tmp_path):
     if shutil.which("dot"):
         assert list(out.glob("Mouse_line_pedigrees_*.pdf"))
         assert (out / "trees" / "TEST.png").exists()
+
+
+def test_command_line_errors(tmp_path):
+    script = str(ROOT / "mouse_line_tracker.py")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    r = subprocess.run([sys.executable, script], capture_output=True, text=True, cwd=empty)
+    # the repo folder itself has no CSVs either (they are git-ignored), so this must fail cleanly
+    if not list(ROOT.glob("*.csv")):
+        assert r.returncode != 0 and "No CSV file found" in r.stderr
+    r = subprocess.run([sys.executable, script, "missing.csv"], capture_output=True, text=True, cwd=empty)
+    assert r.returncode != 0 and "File not found" in r.stderr
