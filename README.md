@@ -124,7 +124,7 @@ Open `mouse_line_tracker.py` in any text editor; the settings are near the top:
 
 ```python
 START_DATE = "2022-01-01"                            # report mice born on/after this date
-EXCLUDE_COLONIES = {"GGCB", "GGCD", "CBGG", "SDGG"}  # non-transgenic stock colonies
+EXCLUDE_COLONIES = {"xxxx"}                          # exclude your non-transgenic stock colonies
 DRIFT_AMBER, DRIFT_RED = 5, 10                       # JAX: refresh every 5-10 generations
 F_AMBER, F_RED = 0.375, 0.5                          # F after 2 / 3 generations of full-sib mating
 ```
