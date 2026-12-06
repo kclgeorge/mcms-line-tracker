@@ -1,0 +1,11 @@
+name: mouse-tracker
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pandas
+  - numpy
+  - openpyxl
+  - pypdf
+  - graphviz   # provides the 'dot' program used to draw the pedigree trees
+  - pytest     # only needed to run the tests

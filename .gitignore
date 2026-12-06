@@ -1,0 +1,17 @@
+# Colony data and generated reports: never commit these
+*.csv
+*.xlsx
+*.pdf
+results/
+out/
+trees/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
